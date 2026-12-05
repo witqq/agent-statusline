@@ -1,8 +1,11 @@
 """Client-independent input, segments, and layout for terminal status lines."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
+import json
 import os
 from pathlib import Path
 import stat
@@ -26,7 +29,7 @@ class Snapshot:
     effort: str | None = None
     context_used: float | None = None
     limits: tuple[Limit, ...] = ()
-    instance: str = "main"
+    instance: str = ""
     available_resets: int | None = None
 
 
@@ -58,12 +61,51 @@ def _branch(cwd: Path, interval: int) -> str:
         return ""
 
 
+def _arc_mount(cwd: Path) -> Path | None:
+    trunk = Path(os.environ.get("ARC_TRUNK_PATH") or Path.home() / "arcadia")
+    base = Path(os.environ.get("ARC_WT_BASE_PATH") or Path.home() / "arcadia-wt")
+    if cwd == trunk or trunk in cwd.parents:
+        return trunk
+    if base in cwd.parents:
+        return base / cwd.relative_to(base).parts[0]
+    return next((p for p in (cwd, *cwd.parents) if (p / ".arc").is_symlink()), None)
+
+
+@lru_cache(maxsize=64)
+def _arc_branch(mount: Path, interval: int) -> str:
+    try:
+        result = subprocess.run(
+            ["arc", "info", "--json"], cwd=mount, capture_output=True,
+            text=True, errors="replace", timeout=3,
+        )
+        if result.returncode:
+            return ""
+        info = json.loads(result.stdout)
+        if info.get("detached") in (True, "true"):
+            return "det:" + (info.get("hash") or info["branch"])[:8]
+        return info.get("branch") or ""
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return ""
+
+
 def identity(state: Snapshot) -> str:
     name = state.cwd.name or str(state.cwd)
+    mount = _arc_mount(state.cwd)
+    if mount:
+        branch = _arc_branch(mount, int(time.monotonic() // 15))
+        if branch and branch == mount.name:
+            name = "" if state.cwd == mount else name + "@"
+            name += "⎇ " + branch
+            branch = ""
+        elif state.cwd != mount:
+            name += "@" + mount.name
+    else:
+        branch = _branch(state.cwd, int(time.monotonic() // 5))
+    if branch:
+        branch = "⎇ " + branch
     if state.instance:
         name = f"[{state.instance}] {name}"
     model = state.model if not state.effort else f"{state.model}:{state.effort}"
-    branch = _branch(state.cwd, int(time.monotonic() // 5))
     return "|".join(filter(None, (name, branch, model))).translate(_CONTROLS)
 
 

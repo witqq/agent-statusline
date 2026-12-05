@@ -3,6 +3,8 @@
 import json
 import re
 import sys
+import threading
+from concurrent.futures import Future, TimeoutError
 from pathlib import Path
 
 from core import Limit, Snapshot
@@ -67,6 +69,43 @@ def snapshot(state):
     )
 
 
+# The TUI stops polling if a resource read takes one second. Project I/O
+# (including Arc and .agent-status on a FUSE mount) may take longer.
+_pending = None
+_pending_state = None
+_last_text = None
+_last_state = None
+
+
+def _render_in_background(state, future):
+    try:
+        future.set_result(render(state))
+    except Exception as error:
+        future.set_exception(error)
+
+
+def footer_text(state):
+    global _pending, _pending_state, _last_text, _last_state
+    if state is None:
+        return None
+    if _pending is not None and _pending.done():
+        finished, _pending = _pending, None
+        _last_text = finished.result()
+        _last_state = _pending_state
+    if _pending is None:
+        _pending_state = state
+        _pending = Future()
+        threading.Thread(target=_render_in_background, args=(state, _pending), daemon=True).start()
+    if _pending_state == state:
+        try:
+            return _pending.result(timeout=0.05)
+        except TimeoutError:
+            pass
+    if _last_state is not None and _last_state.cwd == state.cwd:
+        return _last_text
+    return state.model
+
+
 def respond(method, params):
     if method == "initialize":
         return {
@@ -101,7 +140,7 @@ def respond(method, params):
                 {
                     "uri": URI,
                     "mimeType": "application/json",
-                    "text": json.dumps(render(state) if state else None, ensure_ascii=False),
+                    "text": json.dumps(footer_text(state), ensure_ascii=False),
                 }
             ]
         }
