@@ -9,7 +9,7 @@ from pathlib import Path
 
 from core import Limit, Snapshot
 from layout import render
-from reset_credits import available_resets
+from reset_credits import current_account
 
 
 URI = "ui://claude-footer/footer"
@@ -60,12 +60,13 @@ def snapshot(state):
         return None
     effort = model.get("reasoning_level")
     usage = thread.get("usage") or {}
+    account = current_account()
     return Snapshot(
         client="codex", cwd=Path(cwd), project_dir=Path(cwd),
         model=model_name(model), effort=EFFORT.get(effort, effort),
         context_used=(usage.get("context") or {}).get("used_percentage"),
         limits=tuple(rate_limits(state.get("account") or {})),
-        available_resets=available_resets(),
+        instance=account.instance, available_resets=account.resets,
     )
 
 
@@ -101,9 +102,13 @@ def footer_text(state):
             return _pending.result(timeout=0.05)
         except TimeoutError:
             pass
-    if _last_state is not None and _last_state.cwd == state.cwd:
+    # Different accounts can have the same local part.
+    if (_last_state is not None and _last_state.cwd == state.cwd
+            and _last_state.instance == state.instance
+            and _last_state.limits == state.limits
+            and _last_state.available_resets == state.available_resets):
         return _last_text
-    return state.model
+    return f"[{state.instance}] {state.model}"
 
 
 def respond(method, params):
