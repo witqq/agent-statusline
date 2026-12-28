@@ -6,10 +6,12 @@ import sys
 import threading
 from concurrent.futures import Future, TimeoutError
 from pathlib import Path
+from types import ModuleType
 
-from core import Limit, Snapshot
+from core import brief
 from layout import render
 from reset_credits import current_account
+from snapshot import Limit, Snapshot
 
 
 URI = "ui://claude-footer/footer"
@@ -78,11 +80,53 @@ _last_text = None
 _last_state = None
 
 
+_directory = Path(__file__).resolve().parent
+_sources = None
+
+
+def _render_text(renderer, state):
+    text = renderer(state)
+    if not isinstance(text, str):
+        raise TypeError("Invalid statusline layout")
+    return text
+
+
+def _render_current(state):
+    """One worker at a time owns the live layout and its VCS caches."""
+    # Keep the original I/O-free brief() for the polling thread. Unverified
+    # user edits must only run in the background worker.
+    global render, _sources
+    try:
+        sources = {name: (_directory / f"{name}.py").read_bytes() for name in ("core", "layout")}
+    except OSError:
+        return _render_text(render, state)
+    if sources == _sources:
+        return _render_text(render, state)
+
+    # Compile the actual bytes even for same-size saves within one second.
+    # Fresh modules keep the previous functions intact if an edit is incomplete.
+    previous = {name: sys.modules[name] for name in sources}
+    try:
+        for name, source in sources.items():
+            module = ModuleType(name)
+            module.__file__ = str(_directory / f"{name}.py")
+            sys.modules[name] = module
+            exec(compile(source, module.__file__, "exec"), module.__dict__)
+        candidate = sys.modules["layout"].render
+        text = _render_text(candidate, state)
+    except Exception:
+        sys.modules.update(previous)
+        return _render_text(render, state)
+    render, _sources = candidate, sources
+    return text
+
+
 def _render_in_background(state, future):
     try:
-        future.set_result(render(state))
-    except Exception as error:
-        future.set_exception(error)
+        future.set_result(_render_current(state))
+    except Exception:
+        # A custom segment can fail on a later snapshot. Keep polling for fixes.
+        future.set_result(brief(state))
 
 
 def footer_text(state):
@@ -108,7 +152,7 @@ def footer_text(state):
             and _last_state.limits == state.limits
             and _last_state.available_resets == state.available_resets):
         return _last_text
-    return f"[{state.instance}] {state.model}"
+    return brief(state)
 
 
 def respond(method, params):

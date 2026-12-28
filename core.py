@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from functools import lru_cache
 import json
 import os
@@ -11,33 +10,16 @@ from pathlib import Path
 import stat
 import subprocess
 import time
+import unicodedata
 
-
-@dataclass(frozen=True)
-class Limit:
-    label: str
-    used: float
-    resets_at: float | None = None
-
-
-@dataclass(frozen=True)
-class Snapshot:
-    client: str
-    cwd: Path
-    project_dir: Path
-    model: str
-    effort: str | None = None
-    context_used: float | None = None
-    limits: tuple[Limit, ...] = ()
-    instance: str = ""
-    available_resets: int | None = None
+from snapshot import Limit, Snapshot
 
 
 Segment = Callable[[Snapshot], str]
 _CONTROLS = dict.fromkeys((*range(32), *range(127, 160)))
 
 
-def row(*segments: Segment, separator: str = "  ") -> Segment:
+def row(*segments: Segment, separator: str = "|") -> Segment:
     """Join nonempty segments on the same line."""
     def render(state: Snapshot) -> str:
         return separator.join(filter(None, (segment(state) for segment in segments)))
@@ -88,25 +70,52 @@ def _arc_branch(mount: Path, interval: int) -> str:
         return ""
 
 
+def _short_name(name: str) -> str:
+    """Keep both ends of a name within 16 terminal columns."""
+    name = name.translate(_CONTROLS)
+    widths = [0 if unicodedata.combining(c) else
+              2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in name]
+    if sum(widths) <= 16:
+        return name
+    left, right = 0, len(name)
+    budget = 8
+    while widths[left] <= budget:
+        budget -= widths[left]
+        left += 1
+    budget = 7
+    while widths[right - 1] <= budget:
+        right -= 1
+        budget -= widths[right]
+    while right < len(name) and unicodedata.combining(name[right]):
+        right += 1
+    return name[:left] + "…" + name[right:]
+
+
+def _label(state: Snapshot) -> str:
+    return "@" + state.instance if state.instance else ""
+
+
+def brief(state: Snapshot) -> str:
+    return "|".join(filter(None, (_label(state), state.model))).translate(_CONTROLS)
+
+
 def identity(state: Snapshot) -> str:
-    name = state.cwd.name or str(state.cwd)
+    name = _short_name(state.cwd.name or str(state.cwd))
     mount = _arc_mount(state.cwd)
     if mount:
         branch = _arc_branch(mount, int(time.monotonic() // 15))
         if branch and branch == mount.name:
             name = "" if state.cwd == mount else name + "@"
-            name += "⎇ " + branch
+            name += "⎇" + _short_name(branch)
             branch = ""
         elif state.cwd != mount:
-            name += "@" + mount.name
+            name += "@" + _short_name(mount.name)
     else:
         branch = _branch(state.cwd, int(time.monotonic() // 5))
     if branch:
-        branch = "⎇ " + branch
-    if state.instance:
-        name = f"[{state.instance}] {name}"
+        branch = "⎇" + _short_name(branch)
     model = state.model if not state.effort else f"{state.model}:{state.effort}"
-    return "|".join(filter(None, (name, branch, model))).translate(_CONTROLS)
+    return "|".join(filter(None, (_label(state), name, branch, model))).translate(_CONTROLS)
 
 
 def context(state: Snapshot) -> str:
@@ -133,8 +142,8 @@ def limits(state: Snapshot) -> str:
             part += f"({until_reset(window.resets_at)})"
         parts.append(part)
     if state.available_resets is not None:
-        parts.append(f"resets:{state.available_resets}")
-    return " ".join(parts)
+        parts.append(f"res:{state.available_resets}")
+    return "|".join(parts)
 
 
 def agent_status(state: Snapshot) -> str:
